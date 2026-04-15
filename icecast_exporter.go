@@ -15,10 +15,8 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"flag"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -69,7 +67,7 @@ type IcecastStatusSource struct {
 	StreamStartIso8601 ISO8601 `json:"stream_start_iso8601"`
 }
 
-// JSON structure if zero or multiple streams active
+// JSON structure with sources as a slice (zero or multiple streams active)
 type IcecastStatus struct {
 	Icestats struct {
 		ServerStartIso8601 ISO8601               `json:"server_start_iso8601"`
@@ -77,11 +75,11 @@ type IcecastStatus struct {
 	} `json:"icestats"`
 }
 
-// JSON structure if exactly one stream active
-type IcecastStatusSingle struct {
+// Raw JSON structure where Source is deferred for two-step unmarshaling
+type IcecastStatusRaw struct {
 	Icestats struct {
-		ServerStartIso8601 ISO8601             `json:"server_start_iso8601"`
-		Source             IcecastStatusSource `json:"source"`
+		ServerStartIso8601 ISO8601          `json:"server_start_iso8601"`
+		Source             json.RawMessage  `json:"source"`
 	} `json:"icestats"`
 }
 
@@ -211,34 +209,27 @@ func (e *Exporter) scrape(status chan<- *IcecastStatus) {
 	defer resp.Body.Close()
 	e.up.Set(1)
 
-	// Copy response body into intermediate buffer,
-	// so we can deserialize twice
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		e.up.Set(0)
-		log.Errorf("Can't ready response body: %v", err)
+	var raw IcecastStatusRaw
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		log.Errorf("Can't read JSON: %v", err)
+		e.jsonParseFailures.Inc()
 		return
 	}
 
-	buf := bytes.NewBuffer(bodyBytes)
 	var s IcecastStatus
-	err = json.NewDecoder(buf).Decode(&s)
+	s.Icestats.ServerStartIso8601 = raw.Icestats.ServerStartIso8601
 
-	if err != nil {
-		// If only a single stream is active, the JSON will
-		// have a different format with "source" being an object
-		buf := bytes.NewBuffer(bodyBytes)
-		var s2 IcecastStatusSingle
-		err = json.NewDecoder(buf).Decode(&s2)
-		if err != nil {
-			log.Errorf("Can't read JSON: %v", err)
-			e.jsonParseFailures.Inc()
-			return
+	// Icecast 2.4.x: source is an array when 0 or 2+ listeners
+	// Icecast 2.5.x: source is a single object when exactly 1 listener
+	// source may also be absent (0 listeners) or a non-object scalar — ignore silently
+	if len(raw.Icestats.Source) > 0 {
+		if err := json.Unmarshal(raw.Icestats.Source, &s.Icestats.Source); err != nil {
+			var single IcecastStatusSource
+			if err := json.Unmarshal(raw.Icestats.Source, &single); err == nil {
+				s.Icestats.Source = []IcecastStatusSource{single}
+			}
+			// If both fail (e.g. source=0), silently ignore
 		}
-
-		// Copy over to staus object
-		s.Icestats.ServerStartIso8601 = s2.Icestats.ServerStartIso8601
-		s.Icestats.Source = []IcecastStatusSource{s2.Icestats.Source}
 	}
 
 	status <- &s
